@@ -1,4 +1,4 @@
-"""`fraudshield` command line: generate | train | evaluate | drift | serve."""
+"""`fraudshield` command line: generate | train | evaluate | drift | labels | serve."""
 
 from __future__ import annotations
 
@@ -90,6 +90,75 @@ def _drift(args) -> int:
     return 0
 
 
+def _labels(args) -> int:
+    import numpy as np
+
+    from .data import generate_next_month, load_transactions
+    from .features import FEATURES
+    from .labels import LabelDelayModel, monitoring_timeline, summarise_errors, training_label_experiment
+    from .monitor import current_features
+    from .registry import ModelRegistry
+
+    s = get_settings()
+    delays = LabelDelayModel(
+        fast_share=args.fast_share, fast_days=tuple(args.fast_days), chargeback_days=tuple(args.chargeback_days)
+    )
+    seeds = list(range(args.seeds))
+    model, meta = ModelRegistry(args.registry or s.registry_dir).load()
+    history = _load(Path(args.data or s.data_path))
+    cur_path = Path(args.current or s.next_month_path)
+    current = load_transactions(cur_path) if cur_path.exists() else generate_next_month()
+    X = current_features(history, current.reset_index(drop=True))[FEATURES].to_numpy(float)
+    scores = model.predict_proba(X)
+    timelines = [
+        monitoring_timeline(current.reset_index(drop=True), scores, model.threshold, delays=delays, seed=k)
+        for k in seeds
+    ]
+    errors = [summarise_errors(t["timeline"]) for t in timelines]
+    mae = {
+        est: {m: float(np.mean([e[est][m] for e in errors])) for m in ("precision", "fraud_rate", "recall")}
+        for est in ("naive", "ipw")
+    }
+    print(f"Delay model: {delays}  (maturity {delays.maturity_days:.0f} days, seeds {seeds})")
+    print(f"Live monitoring of {cur_path.name} with model {meta['version']} (seed 0 shown):")
+    print(
+        f"  {'day':>4} {'labels in':>9} {'precision: truth':>17} {'naive':>7} {'IPW':>7}   {'fraud rate: truth':>17} {'naive':>7} {'IPW':>7}"
+    )
+    for r in timelines[0]["timeline"]:
+        t, n, w = r["truth"], r["naive"], r["ipw"]
+        print(
+            f"  {r['day']:>4} {r['label_coverage']:>9.0%} {t['precision']:>17.3f} {n['precision']:>7.3f} {w['precision']:>7.3f}"
+            f"   {t['fraud_rate']:>17.4f} {n['fraud_rate']:>7.4f} {w['fraud_rate']:>7.4f}"
+        )
+    print("\nMean absolute error vs truth over the timeline, averaged over seeds:")
+    for est, v in mae.items():
+        print(
+            f"  {est:<6} precision {v['precision']:.3f}   fraud rate {v['fraud_rate']:.4f}   recall {v['recall']:.3f}"
+        )
+    report = {
+        "delay_model": timelines[0]["delay_model"],
+        "model_version": meta["version"],
+        "seeds": seeds,
+        "monitoring": {"timeline_seed0": timelines[0]["timeline"], "mae_by_seed": errors, "mae_mean": mae},
+    }
+    if not args.skip_training:
+        print("\nRetraining on the labels known at the training cutoff (test window, HGB):")
+        runs = [training_label_experiment(history, delays, seed=k) for k in seeds]
+        print(f"  {'variant':<42}{'labelled/true frauds':>22}{'PR-AUC':>9}{'R@1%FPR':>9}{'savings $':>11}")
+        for i, row in enumerate(runs[0]):
+            pr = np.mean([r[i]["test_pr_auc"] for r in runs])
+            rc = np.mean([r[i]["test_recall_at_1pct_fpr"] for r in runs])
+            sv = np.mean([r[i]["test_expected_savings"] for r in runs])
+            lab = np.mean([r[i]["train_frauds_labelled"] for r in runs])
+            print(f"  {row['variant']:<42}{lab:>14.0f} / {row['train_frauds_true']:<5}{pr:>9.3f}{rc:>9.3f}{sv:>11,.0f}")
+        report["training"] = {"runs_by_seed": runs}
+    out = Path(args.out or Path(s.reports_dir) / "delayed_labels.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, default=float))
+    print(f"\nReport written to {out}")
+    return 0
+
+
 def _serve(args) -> int:
     import uvicorn
 
@@ -128,6 +197,18 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--out")
     d.add_argument("--top", type=int, default=10)
     d.set_defaults(func=_drift)
+
+    lb = sub.add_parser("labels", help="delayed-label simulation: monitoring and retraining on partial labels")
+    lb.add_argument("--data", help="history (training-period) transactions")
+    lb.add_argument("--current", help="new-period transactions to monitor")
+    lb.add_argument("--registry")
+    lb.add_argument("--out")
+    lb.add_argument("--seeds", type=int, default=3, help="number of label-arrival simulations to average")
+    lb.add_argument("--fast-share", type=float, default=0.25, help="share of frauds reported quickly")
+    lb.add_argument("--fast-days", type=float, nargs=2, default=(1.0, 7.0))
+    lb.add_argument("--chargeback-days", type=float, nargs=2, default=(30.0, 60.0))
+    lb.add_argument("--skip-training", action="store_true", help="only run the monitoring simulation")
+    lb.set_defaults(func=_labels)
 
     s = sub.add_parser("serve", help="run the FastAPI service")
     s.add_argument("--host", default="0.0.0.0")
