@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -13,13 +14,19 @@ from sklearn.preprocessing import StandardScaler
 from .features import FEATURE_GROUPS, FEATURES
 
 _EPS = 1e-6
+_HAS_ALPHA = "alpha" in inspect.signature(LogisticRegression).parameters
+
+
+def logistic_regression(C: float, **kwargs) -> LogisticRegression:
+    """scikit-learn 1.10 deprecated ``C`` in favour of ``alpha = 1 / C`` (removal in 1.14); support both."""
+    return LogisticRegression(alpha=1.0 / C, **kwargs) if _HAS_ALPHA else LogisticRegression(C=C, **kwargs)
 
 
 def make_estimator(name: str, seed: int = 42):
     """Candidate models. Both use class re-weighting for the ~1.5% positive rate; calibration undoes the bias."""
     if name == "logreg":
         return make_pipeline(
-            StandardScaler(), LogisticRegression(C=0.5, class_weight="balanced", max_iter=2000, random_state=seed)
+            StandardScaler(), logistic_regression(0.5, class_weight="balanced", max_iter=2000, random_state=seed)
         )
     if name == "hgb":
         return HistGradientBoostingClassifier(
@@ -54,7 +61,7 @@ class PlattCalibrator:
         return np.log(p / (1 - p))
 
     def fit(self, raw: np.ndarray, y: np.ndarray) -> PlattCalibrator:
-        lr = LogisticRegression(C=1e4, max_iter=1000)
+        lr = logistic_regression(1e4, max_iter=1000)
         lr.fit(self._logit(raw).reshape(-1, 1), y)
         self.a, self.b = float(lr.coef_[0, 0]), float(lr.intercept_[0])
         return self
