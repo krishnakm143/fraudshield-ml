@@ -13,6 +13,7 @@ same matrix, which is the guard against training/serving skew and label leakage.
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections import deque
 from dataclasses import dataclass, field
@@ -92,6 +93,9 @@ def _finish(
 ) -> dict[str, np.ndarray]:
     """Shared final transformation so offline and online paths cannot diverge."""
     amount = np.asarray(amount, dtype=float)
+    # offline rows are sorted so gaps are >= 0; online a late-arriving event can precede the card's newest
+    # event, and log1p of a negative gap would be NaN
+    gap = np.maximum(np.asarray(gap, dtype=float), 0.0)
     la = np.log1p(amount)
     speed = dist_prev / (np.maximum(gap, 60.0) / HOUR)
     ratio = np.where(n > 0, amount / np.maximum(mean_amt, 0.01), 1.0)
@@ -220,13 +224,20 @@ class CardState:
     prev_lat: float = 0.0
     prev_lon: float = 0.0
     home_country: str | None = None
-    window: deque = field(default_factory=deque)  # (t, amount) within the last 24h
+    window: deque = field(default_factory=deque)  # (t, amount) within 24h of the newest event, sorted by t
     categories: set = field(default_factory=set)
     devices: set = field(default_factory=set)
 
 
 class CardStateStore:
-    """Incremental per-card state: an in-process stand-in for an online feature store (e.g. Redis)."""
+    """Incremental per-card state: an in-process stand-in for an online feature store (e.g. Redis).
+
+    Events normally arrive in time order. A late event (older than the card's newest one) is scored
+    against the current aggregates, its gap is clamped to 0 and its trailing windows only count events
+    at or before its own timestamp; committing it keeps the newest event as the "previous" reference.
+    The store itself is not thread-safe: :class:`~fraudshield.service.FraudService` serialises access
+    per card.
+    """
 
     def __init__(self) -> None:
         self.cards: dict[str, CardState] = {}
@@ -255,7 +266,7 @@ class CardStateStore:
         c1h = c24h = small1h = 0
         s24h = 0.0
         for wt, wa in s.window:
-            if wt >= t - DAY:
+            if t - DAY <= wt <= t:
                 c24h += 1
                 s24h += wa
                 if wt >= t - HOUR:
@@ -295,11 +306,16 @@ class CardStateStore:
         s.sumsq_la += la * la
         s.sum_lat += float(txn["lat"])
         s.sum_lon += float(txn["lon"])
-        s.prev_t, s.prev_lat, s.prev_lon = t, float(txn["lat"]), float(txn["lon"])
+        if s.prev_t is None or t >= s.prev_t:
+            s.prev_t, s.prev_lat, s.prev_lon = t, float(txn["lat"]), float(txn["lon"])
         if s.home_country is None:
             s.home_country = txn["country"]
-        s.window.append((t, amount))
-        while s.window and s.window[0][0] < t - DAY:
+        if not s.window or t >= s.window[-1][0]:
+            s.window.append((t, amount))
+        else:  # late event: keep the window sorted so eviction below stays correct
+            s.window.insert(bisect.bisect_right(s.window, t, key=lambda w: w[0]), (t, amount))
+        newest = s.window[-1][0]
+        while s.window and s.window[0][0] < newest - DAY:
             s.window.popleft()
         s.categories.add(txn["merchant_category"])
         if txn["channel"] == "online":

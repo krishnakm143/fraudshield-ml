@@ -1,4 +1,4 @@
-.PHONY: install data train evaluate drift run test lint format docker clean
+.PHONY: install data train evaluate drift labels run test lint format docker clean
 
 install:
 	pip install -e ".[dev]"
@@ -14,6 +14,9 @@ evaluate:
 
 drift:
 	fraudshield drift
+
+labels:
+	fraudshield labels
 
 run:
 	uvicorn fraudshield.api:app --reload --port 8000
